@@ -104,7 +104,7 @@ public class BreezController : Controller
 
     [HttpPost("sweep")]
     [Authorize(Policy = Policies.CanModifyStoreSettings, AuthenticationSchemes = AuthenticationSchemes.Cookie)]
-    public async Task<IActionResult> Sweep(string storeId, string address, uint satPerByte)
+    public async Task<IActionResult> Sweep(string storeId)
     {
         var client = _breezService.GetClient(storeId);
         if (client is null)
@@ -112,26 +112,32 @@ public class BreezController : Controller
             return RedirectToAction(nameof(Configure), new {storeId});
         }
 
-        if (address.Equals("store", StringComparison.InvariantCultureIgnoreCase))
-        {
-            var store = ControllerContext.HttpContext.GetStoreData()
-                .GetDerivationSchemeSettings(_paymentMethodHandlerDictionary, "BTC");
-            var res = await _btcWalletProvider.GetWallet(storeId)
-                .ReserveAddressAsync(storeId, store.AccountDerivation, "Breez");
-            address = res.Address.ToString();
-        }
-
         try
         {
-            var response = client.Sdk.RedeemOnchainFunds(new RedeemOnchainFundsRequest(address, satPerByte));
+            // In Spark SDK, deposits are automatically claimed
+            // List and claim any unclaimed deposits
+            var deposits = await client.Sdk.ListUnclaimedDeposits(new ListUnclaimedDepositsRequest());
+            var claimedCount = 0;
 
-            TempData[WellKnownTempData.SuccessMessage] = $"sweep successful: {response.txid}";
+            foreach (var deposit in deposits.deposits)
+            {
+                try
+                {
+                    await client.Sdk.ClaimDeposit(new ClaimDepositRequest(deposit.id));
+                    claimedCount++;
+                }
+                catch
+                {
+                    // Continue with next deposit
+                }
+            }
+
+            TempData[WellKnownTempData.SuccessMessage] = $"Claimed {claimedCount} deposits";
         }
         catch (Exception e)
         {
-            TempData[WellKnownTempData.ErrorMessage] = $"error with sweep: {e.Message}";
+            TempData[WellKnownTempData.ErrorMessage] = $"error claiming deposits: {e.Message}";
         }
-
 
         return View((object) storeId);
     }
@@ -263,28 +269,9 @@ public class BreezController : Controller
             return RedirectToAction(nameof(Configure), new {storeId});
         }
 
-        if (address.Equals("store", StringComparison.InvariantCultureIgnoreCase))
-        {
-            var store = ControllerContext.HttpContext.GetStoreData()
-                .GetDerivationSchemeSettings(_paymentMethodHandlerDictionary, "BTC");
-            var res = await _btcWalletProvider.GetWallet(storeId)
-                .ReserveAddressAsync(storeId, store.AccountDerivation, "Breez");
-            address = res.Address.ToString();
-        }
-
-        try
-        {
-            
-            
-            var prep = client.Sdk.PrepareOnchainPayment(new PrepareOnchainPaymentRequest(amount, SwapAmountType.Send, satPerByte));
-            var result = client.Sdk.PayOnchain(new PayOnchainRequest(address, prep));
-            // var result = client.Sdk.SendSpontaneousPayment(new SendSpontaneousPaymentRequestew SendOnchainRequest(amount, address, feesHash, satPerByte));
-            TempData[WellKnownTempData.SuccessMessage] = $"swap out created: {result.reverseSwapInfo.id}";
-        }
-        catch (Exception e)
-        {
-            TempData[WellKnownTempData.ErrorMessage] = $"Couldnt create swap out: {e.Message}";
-        }
+        // Spark SDK doesn't support onchain swap-out
+        // This is a nodeless protocol focused on Lightning
+        TempData[WellKnownTempData.ErrorMessage] = "Swap out is not available in Spark SDK (nodeless mode). Please withdraw via Lightning.";
 
         return RedirectToAction("SwapOut", new {storeId});
     }
@@ -304,7 +291,7 @@ public class BreezController : Controller
 
     [HttpPost("swapin/{address}/refund")]
     [Authorize(Policy = Policies.CanModifyStoreSettings, AuthenticationSchemes = AuthenticationSchemes.Cookie)]
-    public async Task<IActionResult> SwapInRefund(string storeId, string address, string refundAddress, uint satPerByte)
+    public async Task<IActionResult> SwapInRefund(string storeId, string depositId, string refundAddress)
     {
         var client = _breezService.GetClient(storeId);
         if (client is null)
@@ -314,8 +301,8 @@ public class BreezController : Controller
 
         try
         {
-            var resp = client.Sdk.Refund(new RefundRequest(address, refundAddress, satPerByte));
-            TempData[WellKnownTempData.SuccessMessage] = $"Refund tx: {resp.refundTxId}";
+            var resp = await client.Sdk.RefundDeposit(new RefundDepositRequest(depositId, refundAddress));
+            TempData[WellKnownTempData.SuccessMessage] = $"Refund successful: {resp.txId}";
         }
         catch (Exception e)
         {

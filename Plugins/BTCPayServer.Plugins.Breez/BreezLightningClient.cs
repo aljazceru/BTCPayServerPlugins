@@ -178,8 +178,8 @@ public class BreezLightningClient : ILightningClient, IDisposable
 
         return new LightningNodeInformation()
         {
-            Alias = $"spark {response.nodeId}",
-            BlockHeight = (int)(response.blockHeight ?? 0)
+            Alias = "Breez Spark (nodeless)",
+            BlockHeight = 0
         };
     }
 
@@ -191,7 +191,7 @@ public class BreezLightningClient : ILightningClient, IDisposable
         {
             OnchainBalance = new OnchainBalance()
             {
-                Confirmed = Money.Satoshis((long)response.balanceSats)
+                Confirmed = Money.Zero
             },
             OffchainBalance = new OffchainBalance()
             {
@@ -245,8 +245,8 @@ public class BreezLightningClient : ILightningClient, IDisposable
                         PaymentStatus.Pending => LightningPaymentStatus.Pending,
                         _ => LightningPaymentStatus.Unknown
                     },
-                    TotalAmount = LightMoney.Satoshis((long)sendResponse.payment.amountSats),
-                    FeeAmount = (long)sendResponse.payment.feesSats
+                    TotalAmount = LightMoney.Satoshis((long)sendResponse.payment.amount),
+                    FeeAmount = (long)sendResponse.payment.fees
                 }
             };
         }
@@ -291,9 +291,9 @@ public class BreezLightningClient : ILightningClient, IDisposable
     {
         return new LightningInvoice()
         {
-            BOLT11 = response.destination,
+            BOLT11 = response.paymentRequest,
             Status = LightningInvoiceStatus.Unpaid,
-            Amount = LightMoney.Satoshis((long)response.feesSats)
+            Amount = LightMoney.Satoshis((long)response.fee)
         };
     }
 
@@ -301,10 +301,21 @@ public class BreezLightningClient : ILightningClient, IDisposable
     {
         if (payment == null) return null;
 
+        string paymentHash = null;
+        string bolt11 = null;
+
+        if (payment.details is PaymentDetails.Lightning lightningDetails)
+        {
+            paymentHash = lightningDetails.paymentHash;
+            bolt11 = lightningDetails.invoice;
+        }
+
         return new LightningInvoice()
         {
             Id = payment.id,
-            Amount = LightMoney.Satoshis((long)payment.amountSats),
+            PaymentHash = paymentHash ?? payment.id,
+            BOLT11 = bolt11,
+            Amount = LightMoney.Satoshis((long)payment.amount),
             Status = payment.status switch
             {
                 PaymentStatus.Pending => LightningInvoiceStatus.Unpaid,
@@ -312,7 +323,7 @@ public class BreezLightningClient : ILightningClient, IDisposable
                 PaymentStatus.Completed => LightningInvoiceStatus.Paid,
                 _ => LightningInvoiceStatus.Unpaid
             },
-            PaidAt = payment.timestamp.HasValue ? DateTimeOffset.FromUnixTimeSeconds((long)payment.timestamp.Value) : null
+            PaidAt = DateTimeOffset.FromUnixTimeSeconds((long)payment.timestamp)
         };
     }
 
@@ -320,10 +331,24 @@ public class BreezLightningClient : ILightningClient, IDisposable
     {
         if (payment == null) return null;
 
+        string paymentHash = null;
+        string preimage = null;
+        string bolt11 = null;
+
+        if (payment.details is PaymentDetails.Lightning lightningDetails)
+        {
+            paymentHash = lightningDetails.paymentHash;
+            preimage = lightningDetails.preimage;
+            bolt11 = lightningDetails.invoice;
+        }
+
         return new LightningPayment()
         {
             Id = payment.id,
-            Amount = LightMoney.Satoshis((long)payment.amountSats),
+            PaymentHash = paymentHash ?? payment.id,
+            Preimage = preimage,
+            BOLT11 = bolt11,
+            Amount = LightMoney.Satoshis((long)payment.amount),
             Status = payment.status switch
             {
                 PaymentStatus.Failed => LightningPaymentStatus.Failed,
@@ -331,9 +356,9 @@ public class BreezLightningClient : ILightningClient, IDisposable
                 PaymentStatus.Pending => LightningPaymentStatus.Pending,
                 _ => LightningPaymentStatus.Unknown
             },
-            CreatedAt = payment.timestamp.HasValue ? DateTimeOffset.FromUnixTimeSeconds((long)payment.timestamp.Value) : DateTimeOffset.Now,
-            Fee = LightMoney.Satoshis((long)payment.feesSats),
-            AmountSent = LightMoney.Satoshis((long)payment.amountSats)
+            CreatedAt = DateTimeOffset.FromUnixTimeSeconds((long)payment.timestamp),
+            Fee = LightMoney.Satoshis((long)payment.fees),
+            AmountSent = LightMoney.Satoshis((long)payment.amount)
         };
     }
 
