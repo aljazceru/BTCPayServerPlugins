@@ -1,9 +1,8 @@
 ﻿using System;
 using System.Collections.Generic;
 using System.IO;
-using System.IO.Compression;
 using System.Threading.Tasks;
-using Breez.Sdk;
+using Breez.Sdk.Spark;
 using BTCPayServer.Abstractions.Constants;
 using BTCPayServer.Client;
 using BTCPayServer.Data;
@@ -332,18 +331,6 @@ public class BreezController : Controller
     {
         return View(await _breezService.Get(storeId));
     }
-    
-    private static async Task<byte[]> ReadAsByteArrayAsync( Stream source)
-    {
-        // Optimization
-        if (source is MemoryStream memorySource)
-            return memorySource.ToArray();
-
-        using var memoryStream = new MemoryStream();
-        await source.CopyToAsync(memoryStream);
-        return memoryStream.ToArray();
-    }
-
     [HttpPost("configure")]
     [Authorize(Policy = Policies.CanModifyStoreSettings, AuthenticationSchemes = AuthenticationSchemes.Cookie)]
     public async Task<IActionResult> Configure(string storeId, string command, BreezSettings settings)
@@ -368,7 +355,6 @@ public class BreezController : Controller
 
         if (command == "save")
         {
-          
             try
             {
                 if (string.IsNullOrEmpty(settings.Mnemonic))
@@ -376,48 +362,18 @@ public class BreezController : Controller
                     ModelState.AddModelError(nameof(settings.Mnemonic), "Mnemonic is required");
                     return View(settings);
                 }
-                else
-                 {
-                    try
-                    {
-                        new Mnemonic(settings.Mnemonic);
-                    }
-                    catch (Exception e)
-                    {
-                        ModelState.AddModelError(nameof(settings.Mnemonic), "Invalid mnemonic");
-                        return View(settings);
-                    }
+
+                try
+                {
+                    new Mnemonic(settings.Mnemonic);
+                }
+                catch (Exception e)
+                {
+                    ModelState.AddModelError(nameof(settings.Mnemonic), "Invalid mnemonic");
+                    return View(settings);
                 }
 
-                if (settings.GreenlightCredentials is not null)
-                {
-                    await using var stream = settings.GreenlightCredentials .OpenReadStream();
-                    using var archive = new ZipArchive(stream);
-                    var deviceClientArchiveEntry = archive.GetEntry("client.crt");
-                    var deviceKeyArchiveEntry = archive.GetEntry("client-key.pem");
-                    if(deviceClientArchiveEntry is null || deviceKeyArchiveEntry is null)
-                    {
-                       ModelState.AddModelError(nameof(settings.GreenlightCredentials), "Invalid zip file (does not have client.crt or client-key.pem)");
-                       return View(settings);
-                    }
-                    else
-                    {
-                        var deviceClient = await ReadAsByteArrayAsync(deviceClientArchiveEntry.Open());
-                        var deviceKey = await ReadAsByteArrayAsync(deviceKeyArchiveEntry.Open());
-                        var dir = _breezService.GetWorkDir(storeId);
-                        Directory.CreateDirectory(dir);
-                        await System.IO.File.WriteAllBytesAsync(Path.Combine(dir, "client.crt"), deviceClient);
-                        await System.IO.File.WriteAllBytesAsync(Path.Combine(dir, "client-key.pem"), deviceKey);
-                        
-                        await _breezService.Set(storeId, settings);
-                    }
-                    
-                }
-                else
-                {
-                    
-                    await _breezService.Set(storeId, settings);
-                }
+                await _breezService.Set(storeId, settings);
             }
             catch (Exception e)
             {
@@ -427,7 +383,6 @@ public class BreezController : Controller
 
             if(existing is null)
             {
-
                 existing = new LightningPaymentMethodConfig();
                 var client = _breezService.GetClient(storeId);
                 existing.SetLightningUrl(client);
@@ -436,7 +391,7 @@ public class BreezController : Controller
                 store.SetPaymentMethodConfig(_paymentMethodHandlerDictionary[lnurlPMI], new LNURLPaymentMethodConfig());
                 await _storeRepository.UpdateStore(store);
             }
-            
+
             TempData[WellKnownTempData.SuccessMessage] = "Settings saved successfully";
             return RedirectToAction(nameof(Info), new {storeId});
         }

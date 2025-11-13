@@ -92,7 +92,7 @@ public class BreezService:EventHostedServiceBase
         return settings;
     }
 
-    public  async Task<BreezLightningClient?> Handle(string? storeId, BreezSettings? settings)
+    public async Task<BreezLightningClient?> Handle(string? storeId, BreezSettings? settings)
     {
         if (settings is null)
         {
@@ -105,16 +105,24 @@ public class BreezService:EventHostedServiceBase
         {
             try
             {
-                var network = Network.Main; // _btcPayNetworkProvider.BTC.NBitcoinNetwork;
+                var network = Network.Main;
                 var dir = GetWorkDir(storeId);
                 Directory.CreateDirectory(dir);
                 settings.PaymentKey ??= Guid.NewGuid().ToString();
-                var client = new BreezLightningClient(settings.InviteCode, settings.ApiKey, dir,
-                    network, new Mnemonic(settings.Mnemonic), settings.PaymentKey);
+
+                var client = await BreezLightningClient.Create(
+                    settings.ApiKey,
+                    dir,
+                    network,
+                    new Mnemonic(settings.Mnemonic),
+                    settings.PaymentKey
+                );
+
                 if (storeId is not null)
                 {
                     _clients.AddOrReplace(storeId, client);
                 }
+
                 return client;
             }
             catch (Exception e)

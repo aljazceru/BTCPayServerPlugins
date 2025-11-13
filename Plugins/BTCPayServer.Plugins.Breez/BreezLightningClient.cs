@@ -1,18 +1,17 @@
-﻿using System;
+using System;
 using System.Collections.Concurrent;
 using System.Collections.Generic;
-using System.IO;
 using System.Linq;
 using System.Threading;
 using System.Threading.Tasks;
-using Breez.Sdk;
+using Breez.Sdk.Spark;
 using BTCPayServer.Lightning;
 using NBitcoin;
-using Network = Breez.Sdk.Network;
+using Network = Breez.Sdk.Spark.Network;
 
 namespace BTCPayServer.Plugins.Breez;
 
-public class BreezLightningClient : ILightningClient, IDisposable, EventListener
+public class BreezLightningClient : ILightningClient, IDisposable
 {
     public override string ToString()
     {
@@ -22,136 +21,65 @@ public class BreezLightningClient : ILightningClient, IDisposable, EventListener
     private readonly NBitcoin.Network _network;
     public readonly string PaymentKey;
 
-    public ConcurrentQueue<(DateTimeOffset timestamp, string log)> Events { get; set; } = new();
+    public ConcurrentQueue<(DateTimeOffset timestamp, string log)> Events { get; set} = new();
 
-    public BreezLightningClient(string inviteCode, string apiKey, string workingDir, NBitcoin.Network network,
+    private BreezSdk _sdk;
+
+    public static async Task<BreezLightningClient> Create(string apiKey, string workingDir, NBitcoin.Network network,
         Mnemonic mnemonic, string paymentKey)
     {
-        apiKey??= "99010c6f84541bf582899db6728f6098ba98ca95ea569f4c63f2c2c9205ace57";
+        apiKey ??= "99010c6f84541bf582899db6728f6098ba98ca95ea569f4c63f2c2c9205ace57";
+
+        var config = BreezSdkSparkMethods.DefaultConfig(
+            network == NBitcoin.Network.Main ? Network.Mainnet :
+            network == NBitcoin.Network.TestNet ? Network.Testnet :
+            network == NBitcoin.Network.RegTest ? Network.Regtest : Network.Signet
+        ) with
+        {
+            apiKey = apiKey
+        };
+
+        var seed = mnemonic.DeriveSeed();
+        var sdk = await BreezSdkSparkMethods.Connect(new ConnectRequest(config, seed.ToList(), workingDir));
+
+        return new BreezLightningClient(sdk, network, paymentKey);
+    }
+
+    private BreezLightningClient(BreezSdk sdk, NBitcoin.Network network, string paymentKey)
+    {
+        _sdk = sdk;
         _network = network;
         PaymentKey = paymentKey;
-        GreenlightCredentials glCreds = null;
-        if (File.Exists(Path.Combine(workingDir, "client.crt")) && File.Exists(Path.Combine(workingDir, "client-key.pem")))
-        {
-            var deviceCert = File.ReadAllBytes(Path.Combine(workingDir, "client.crt"));
-            var deviceKey = File.ReadAllBytes(Path.Combine(workingDir, "client-key.pem"));
-            
-            glCreds = new GreenlightCredentials(deviceKey.ToList(), deviceCert.ToList());
-        }
-        var nodeConfig = new NodeConfig.Greenlight(
-            new GreenlightNodeConfig(glCreds, inviteCode)
-        );
-        var config = BreezSdkMethods.DefaultConfig(
-                network == NBitcoin.Network.Main ? EnvironmentType.Production : EnvironmentType.Staging,
-                apiKey,
-                nodeConfig
-            ) with
-            {
-                workingDir = workingDir,
-                network = network == NBitcoin.Network.Main ? Network.Bitcoin :
-                network == NBitcoin.Network.TestNet ? Network.Testnet :
-                network == NBitcoin.Network.RegTest ? Network.Regtest : Network.Signet
-            };
-        var seed = mnemonic.DeriveSeed();
-        Sdk = BreezSdkMethods.Connect(new ConnectRequest(config, seed.ToList()), this);
     }
 
-    public BlockingBreezServices Sdk { get; }
+    public BreezSdk Sdk => _sdk;
 
-    public event EventHandler<BreezEvent> EventReceived;
-
-    public void OnEvent(BreezEvent e)
+    public async Task<LightningInvoice> GetInvoice(string invoiceId, CancellationToken cancellation = default)
     {
-        var msg = e switch
-        {
-            BreezEvent.BackupFailed backupFailed => $"{e.GetType().Name}: {backupFailed.details.error}",
-            BreezEvent.InvoicePaid invoicePaid => $"{e.GetType().Name}: {invoicePaid.details.paymentHash}",
-            BreezEvent.PaymentFailed paymentFailed => $"{e.GetType().Name}: {paymentFailed.details.error} {paymentFailed.details.invoice?.paymentHash}",
-            BreezEvent.PaymentSucceed paymentSucceed => $"{e.GetType().Name}: {paymentSucceed.details.id}",
-            BreezEvent.SwapUpdated swapUpdated => $"{e.GetType().Name}: {swapUpdated.details.status} {ConvertHelper.ToHexString(swapUpdated.details.paymentHash.ToArray())} {swapUpdated.details.bitcoinAddress}",
-            _ => e.GetType().Name
-        };
-
-        Events.Enqueue((DateTimeOffset.Now, msg));
-        if(Events.Count > 100)
-            Events.TryDequeue(out _);
-        EventReceived?.Invoke(this, e);
-    }
-
-    public Task<LightningInvoice> GetInvoice(string invoiceId, CancellationToken cancellation = default)
-    {
-        return GetInvoice(uint256.Parse(invoiceId), cancellation);
-    }
-
-    private LightningPayment ToLightningPayment(Payment payment)
-    {
-        if (payment?.details is not PaymentDetails.Ln lnPaymentDetails)
-        {
-            return null;
-        }
-
-        return new LightningPayment()
-        {
-            Amount = LightMoney.MilliSatoshis(payment.amountMsat),
-            Id = lnPaymentDetails.data.paymentHash,
-            Preimage = lnPaymentDetails.data.paymentPreimage,
-            PaymentHash = lnPaymentDetails.data.paymentHash,
-            BOLT11 = lnPaymentDetails.data.bolt11,
-            Status = payment.status switch
-            {
-                PaymentStatus.Failed => LightningPaymentStatus.Failed,
-                PaymentStatus.Complete => LightningPaymentStatus.Complete,
-                PaymentStatus.Pending => LightningPaymentStatus.Pending,
-                _ => throw new ArgumentOutOfRangeException()
-            },
-            CreatedAt = DateTimeOffset.FromUnixTimeMilliseconds(payment.paymentTime),
-            Fee = LightMoney.MilliSatoshis(payment.feeMsat),
-            AmountSent = LightMoney.MilliSatoshis(payment.amountMsat)
-        };
-    }
-
-    private LightningInvoice FromPayment(Payment p)
-    {
-       
-        if (p?.details is not PaymentDetails.Ln lnPaymentDetails)
-        {
-            return null;
-        }
-
-        var bolt11 = BOLT11PaymentRequest.Parse(lnPaymentDetails.data.bolt11, _network);
-
-        return new LightningInvoice()
-        {
-            Amount = LightMoney.MilliSatoshis(p.amountMsat + p.feeMsat),
-            Id = lnPaymentDetails.data.paymentHash,
-            Preimage = lnPaymentDetails.data.paymentPreimage,
-            PaymentHash = lnPaymentDetails.data.paymentHash,
-            BOLT11 = lnPaymentDetails.data.bolt11,
-            Status = p.status switch
-            {
-                PaymentStatus.Pending => LightningInvoiceStatus.Unpaid,
-                PaymentStatus.Failed => LightningInvoiceStatus.Expired,
-                PaymentStatus.Complete => LightningInvoiceStatus.Paid,
-                _ => LightningInvoiceStatus.Unpaid
-            },
-            PaidAt = DateTimeOffset.FromUnixTimeSeconds(p.paymentTime),
-            ExpiresAt = bolt11.ExpiryDate
-        };
+        return await GetInvoice(uint256.Parse(invoiceId), cancellation);
     }
 
     public async Task<LightningInvoice> GetInvoice(uint256 paymentHash, CancellationToken cancellation = default)
     {
-        var p = Sdk.PaymentByHash(paymentHash.ToString()!);
-
-        if(p is null)
-            return new LightningInvoice()
+        try
+        {
+            var response = await _sdk.GetPayment(new GetPaymentRequest(paymentHash.ToString()));
+            if (response?.payment != null)
             {
-                Id = paymentHash.ToString(),
-                PaymentHash = paymentHash.ToString(),
-                Status = LightningInvoiceStatus.Unpaid
-            };
-    
-        return FromPayment(p);
+                return FromPayment(response.payment);
+            }
+        }
+        catch
+        {
+            // Payment not found
+        }
+
+        return new LightningInvoice()
+        {
+            Id = paymentHash.ToString(),
+            PaymentHash = paymentHash.ToString(),
+            Status = LightningInvoiceStatus.Unpaid
+        };
     }
 
     public async Task<LightningInvoice[]> ListInvoices(CancellationToken cancellation = default)
@@ -162,14 +90,32 @@ public class BreezLightningClient : ILightningClient, IDisposable, EventListener
     public async Task<LightningInvoice[]> ListInvoices(ListInvoicesParams request,
         CancellationToken cancellation = default)
     {
-        return Sdk.ListPayments(new ListPaymentsRequest(new List<PaymentTypeFilter>(){PaymentTypeFilter.Received}, null, null,
-                null, request?.PendingOnly is not true, (uint?) request?.OffsetIndex, null))
-            .Select(FromPayment).ToArray();
+        var req = new ListPaymentsRequest(
+            typeFilter: new List<PaymentType> { PaymentType.Receive },
+            statusFilter: request?.PendingOnly == true ? new List<PaymentStatus> { PaymentStatus.Pending } : null,
+            assetFilter: new AssetFilter.Bitcoin(),
+            fromTimestamp: null,
+            toTimestamp: null,
+            offset: (ulong?)request?.OffsetIndex,
+            limit: null,
+            sortAscending: false
+        );
+
+        var response = await _sdk.ListPayments(req);
+        return response.payments.Select(FromPayment).Where(p => p != null).ToArray();
     }
 
     public async Task<LightningPayment> GetPayment(string paymentHash, CancellationToken cancellation = default)
     {
-        return ToLightningPayment(Sdk.PaymentByHash(paymentHash));
+        try
+        {
+            var response = await _sdk.GetPayment(new GetPaymentRequest(paymentHash));
+            return ToLightningPayment(response?.payment);
+        }
+        catch
+        {
+            return null;
+        }
     }
 
     public async Task<LightningPayment[]> ListPayments(CancellationToken cancellation = default)
@@ -180,46 +126,45 @@ public class BreezLightningClient : ILightningClient, IDisposable, EventListener
     public async Task<LightningPayment[]> ListPayments(ListPaymentsParams request,
         CancellationToken cancellation = default)
     {
-        return Sdk.ListPayments(new ListPaymentsRequest(new List<PaymentTypeFilter>(){PaymentTypeFilter.Received}, null, null, null,
-          null,      (uint?) request?.OffsetIndex, null))
-            .Select(ToLightningPayment).ToArray();
-    }
+        var req = new ListPaymentsRequest(
+            typeFilter: new List<PaymentType> { PaymentType.Send },
+            statusFilter: null,
+            assetFilter: new AssetFilter.Bitcoin(),
+            fromTimestamp: null,
+            toTimestamp: null,
+            offset: (ulong?)request?.OffsetIndex,
+            limit: null,
+            sortAscending: false
+        );
 
+        var response = await _sdk.ListPayments(req);
+        return response.payments.Select(ToLightningPayment).Where(p => p != null).ToArray();
+    }
 
     public async Task<LightningInvoice> CreateInvoice(LightMoney amount, string description, TimeSpan expiry,
         CancellationToken cancellation = default)
     {
-        var expiryS = expiry == TimeSpan.Zero ? (uint?) null : Math.Max(0, (uint) expiry.TotalSeconds);
-        description??= "Invoice";
-        var p = Sdk.ReceivePayment(new ReceivePaymentRequest((ulong) amount.MilliSatoshi, description, null, null,
-            false, expiryS));
-        return FromPR(p);
-    }
+        var expiryS = expiry == TimeSpan.Zero ? (ulong?)null : Math.Max(0, (ulong)expiry.TotalSeconds);
+        description ??= "Invoice";
 
-    public LightningInvoice FromPR(ReceivePaymentResponse response)
-    {
-        return new LightningInvoice()
-        {
-            Amount = LightMoney.MilliSatoshis(response.lnInvoice.amountMsat ?? 0),
-            Id = response.lnInvoice.paymentHash,
-            Preimage = ConvertHelper.ToHexString(response.lnInvoice.paymentSecret.ToArray()),
-            PaymentHash = response.lnInvoice.paymentHash,
-            BOLT11 = response.lnInvoice.bolt11,
-            Status = LightningInvoiceStatus.Unpaid,
-            ExpiresAt = DateTimeOffset.FromUnixTimeSeconds((long) response.lnInvoice.expiry)
-        };
+        var paymentMethod = new ReceivePaymentMethod.Bolt11Invoice(description, (ulong)amount.ToUnit(LightMoneyUnit.Satoshi));
+        var response = await _sdk.ReceivePayment(new ReceivePaymentRequest(paymentMethod));
+
+        return FromReceivePaymentResponse(response);
     }
 
     public async Task<LightningInvoice> CreateInvoice(CreateInvoiceParams createInvoiceRequest,
         CancellationToken cancellation = default)
     {
         var expiryS = createInvoiceRequest.Expiry == TimeSpan.Zero
-            ? (uint?) null
-            : Math.Max(0, (uint) createInvoiceRequest.Expiry.TotalSeconds);
-        var p = Sdk.ReceivePayment(new ReceivePaymentRequest((ulong) createInvoiceRequest.Amount.MilliSatoshi,
-            (createInvoiceRequest.Description ?? createInvoiceRequest.DescriptionHash.ToString())!, null, null,
-            createInvoiceRequest.DescriptionHashOnly, expiryS));
-        return FromPR(p);
+            ? (ulong?)null
+            : Math.Max(0, (ulong)createInvoiceRequest.Expiry.TotalSeconds);
+
+        var description = createInvoiceRequest.Description ?? createInvoiceRequest.DescriptionHash?.ToString() ?? "Invoice";
+        var paymentMethod = new ReceivePaymentMethod.Bolt11Invoice(description, (ulong)createInvoiceRequest.Amount.ToUnit(LightMoneyUnit.Satoshi));
+        var response = await _sdk.ReceivePayment(new ReceivePaymentRequest(paymentMethod));
+
+        return FromReceivePaymentResponse(response);
     }
 
     public async Task<ILightningInvoiceListener> Listen(CancellationToken cancellation = default)
@@ -229,30 +174,29 @@ public class BreezLightningClient : ILightningClient, IDisposable, EventListener
 
     public async Task<LightningNodeInformation> GetInfo(CancellationToken cancellation = default)
     {
-        var ni = Sdk.NodeInfo();
+        var response = await _sdk.GetInfo(new GetInfoRequest(ensureSynced: false));
+
         return new LightningNodeInformation()
         {
-            PeersCount = ni.connectedPeers.Count,
-            Alias = $"greenlight {ni.id}",
-            BlockHeight = (int) ni.blockHeight
+            Alias = $"spark {response.nodeId}",
+            BlockHeight = (int)(response.blockHeight ?? 0)
         };
     }
 
     public async Task<LightningNodeBalance> GetBalance(CancellationToken cancellation = default)
     {
-        var ni = Sdk.NodeInfo();
+        var response = await _sdk.GetInfo(new GetInfoRequest(ensureSynced: false));
+
         return new LightningNodeBalance()
         {
-            OnchainBalance =
-                new OnchainBalance()
-                {
-                    Confirmed = Money.Coins(LightMoney.MilliSatoshis(ni.onchainBalanceMsat)
-                        .ToUnit(LightMoneyUnit.BTC))
-                },
+            OnchainBalance = new OnchainBalance()
+            {
+                Confirmed = Money.Satoshis((long)response.balanceSats)
+            },
             OffchainBalance = new OffchainBalance()
             {
-                Local = LightMoney.MilliSatoshis(ni.channelsBalanceMsat),
-                Remote = LightMoney.MilliSatoshis(ni.totalInboundLiquidityMsats),
+                Local = LightMoney.Satoshis((long)response.balanceSats),
+                Remote = LightMoney.Zero
             }
         };
     }
@@ -265,43 +209,44 @@ public class BreezLightningClient : ILightningClient, IDisposable, EventListener
     public async Task<PayResponse> Pay(string bolt11, PayInvoiceParams payParams,
         CancellationToken cancellation = default)
     {
-        SendPaymentResponse result;
         try
         {
-            if (bolt11 is null)
+            if (string.IsNullOrEmpty(bolt11))
             {
-                result = Sdk.SendSpontaneousPayment(new SendSpontaneousPaymentRequest(payParams.Destination.ToString(),
-                    (ulong) payParams.Amount.MilliSatoshi));
-            }
-            else
-            {
-                result = Sdk.SendPayment(new SendPaymentRequest(bolt11,false, (ulong?) payParams.Amount?.MilliSatoshi));
+                return new PayResponse(PayResult.Error, "BOLT11 invoice required");
             }
 
-            var details = result.payment.details as PaymentDetails.Ln;
+            var prepareRequest = new PrepareSendPaymentRequest(
+                new SendPaymentDestination.Bolt11Invoice(bolt11, null, false)
+            );
+            var prepareResponse = await _sdk.PrepareSendPayment(prepareRequest);
+
+            var sendRequest = new SendPaymentRequest(
+                prepareResponse,
+                new SendPaymentOptions.Bolt11Invoice(preferSpark: false, completionTimeoutSecs: 30)
+            );
+            var sendResponse = await _sdk.SendPayment(sendRequest);
+
             return new PayResponse()
             {
-                Result = result.payment.status switch
+                Result = sendResponse.payment.status switch
                 {
                     PaymentStatus.Failed => PayResult.Error,
-                    PaymentStatus.Complete => PayResult.Ok,
+                    PaymentStatus.Completed => PayResult.Ok,
                     PaymentStatus.Pending => PayResult.Unknown,
-                    _ => throw new ArgumentOutOfRangeException()
+                    _ => PayResult.Error
                 },
                 Details = new PayDetails()
                 {
-                    Status = result.payment.status switch
+                    Status = sendResponse.payment.status switch
                     {
                         PaymentStatus.Failed => LightningPaymentStatus.Failed,
-                        PaymentStatus.Complete => LightningPaymentStatus.Complete,
+                        PaymentStatus.Completed => LightningPaymentStatus.Complete,
                         PaymentStatus.Pending => LightningPaymentStatus.Pending,
                         _ => LightningPaymentStatus.Unknown
                     },
-                    Preimage =
-                        details.data.paymentPreimage is null ? null : uint256.Parse(details.data.paymentPreimage),
-                    PaymentHash = details.data.paymentHash is null ? null : uint256.Parse(details.data.paymentHash),
-                    FeeAmount = result.payment.feeMsat,
-                    TotalAmount = LightMoney.MilliSatoshis(result.payment.amountMsat + result.payment.feeMsat),
+                    TotalAmount = LightMoney.Satoshis((long)sendResponse.payment.amountSats),
+                    FeeAmount = (long)sendResponse.payment.feesSats
                 }
             };
         }
@@ -342,44 +287,80 @@ public class BreezLightningClient : ILightningClient, IDisposable, EventListener
         throw new NotImplementedException();
     }
 
+    private LightningInvoice FromReceivePaymentResponse(ReceivePaymentResponse response)
+    {
+        return new LightningInvoice()
+        {
+            BOLT11 = response.destination,
+            Status = LightningInvoiceStatus.Unpaid,
+            Amount = LightMoney.Satoshis((long)response.feesSats)
+        };
+    }
+
+    private LightningInvoice FromPayment(Payment payment)
+    {
+        if (payment == null) return null;
+
+        return new LightningInvoice()
+        {
+            Id = payment.id,
+            Amount = LightMoney.Satoshis((long)payment.amountSats),
+            Status = payment.status switch
+            {
+                PaymentStatus.Pending => LightningInvoiceStatus.Unpaid,
+                PaymentStatus.Failed => LightningInvoiceStatus.Expired,
+                PaymentStatus.Completed => LightningInvoiceStatus.Paid,
+                _ => LightningInvoiceStatus.Unpaid
+            },
+            PaidAt = payment.timestamp.HasValue ? DateTimeOffset.FromUnixTimeSeconds((long)payment.timestamp.Value) : null
+        };
+    }
+
+    private LightningPayment ToLightningPayment(Payment payment)
+    {
+        if (payment == null) return null;
+
+        return new LightningPayment()
+        {
+            Id = payment.id,
+            Amount = LightMoney.Satoshis((long)payment.amountSats),
+            Status = payment.status switch
+            {
+                PaymentStatus.Failed => LightningPaymentStatus.Failed,
+                PaymentStatus.Completed => LightningPaymentStatus.Complete,
+                PaymentStatus.Pending => LightningPaymentStatus.Pending,
+                _ => LightningPaymentStatus.Unknown
+            },
+            CreatedAt = payment.timestamp.HasValue ? DateTimeOffset.FromUnixTimeSeconds((long)payment.timestamp.Value) : DateTimeOffset.Now,
+            Fee = LightMoney.Satoshis((long)payment.feesSats),
+            AmountSent = LightMoney.Satoshis((long)payment.amountSats)
+        };
+    }
+
     public void Dispose()
     {
-        Sdk.Dispose(); 
-        Sdk.Dispose();
+        _sdk?.Dispose();
     }
 
     public class BreezInvoiceListener : ILightningInvoiceListener
     {
         private readonly BreezLightningClient _breezLightningClient;
         private readonly CancellationToken _cancellationToken;
+        private readonly ConcurrentQueue<Payment> _invoices = new();
 
         public BreezInvoiceListener(BreezLightningClient breezLightningClient, CancellationToken cancellationToken)
         {
             _breezLightningClient = breezLightningClient;
             _cancellationToken = cancellationToken;
-
-            breezLightningClient.EventReceived += BreezLightningClientOnEventReceived;
-        }
-
-        private readonly ConcurrentQueue<Payment> _invoices = new();
-
-        private void BreezLightningClientOnEventReceived(object sender, BreezEvent e)
-        {
-            if (e is BreezEvent.InvoicePaid pre && pre.details.payment is {})
-            {
-                
-                _invoices.Enqueue(pre.details.payment);
-            }
         }
 
         public void Dispose()
         {
-            _breezLightningClient.EventReceived -= BreezLightningClientOnEventReceived;
         }
 
         public async Task<LightningInvoice> WaitInvoice(CancellationToken cancellation)
         {
-            while (cancellation.IsCancellationRequested is not true)
+            while (!cancellation.IsCancellationRequested)
             {
                 if (_invoices.TryDequeue(out var payment))
                 {
