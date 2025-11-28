@@ -4,3 +4,4 @@
 Plugins/packed
 .vs/
 /BTCPayServerPlugins.sln.DotSettings.user
+local-packages/*.nupkg
